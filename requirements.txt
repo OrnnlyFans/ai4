@@ -1,0 +1,12 @@
+# Queue Monitoring System v6 — Python dependencies
+# Install with: pip install -r requirements.txt
+
+# Core CV & ML
+opencv-python>=4.8.0
+numpy>=1.24.0
+torch>=2.0.0
+ultralytics>=8.0.0       # YOLO + ByteTrack tracker
+
+# ML model loading
+joblib>=1.3.0
+scikit-learn>=1.3.0      # required to unpickle RandomForest models
