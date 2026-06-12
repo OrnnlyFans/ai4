@@ -336,7 +336,7 @@ class QueueMonitor:
     ML_INFER_EVERY = 5
 
     def __init__(self, model_path, conf_threshold=0.15, iou_threshold=0.45,
-                 queue_threshold=5, models_dir='models'):
+             queue_threshold=5, models_dir='models'):
         self.conf_threshold  = conf_threshold
         self.iou_threshold   = iou_threshold
         self.queue_threshold = queue_threshold
@@ -363,10 +363,16 @@ class QueueMonitor:
         self._track_consecutive: dict = {}
         self._track_confirmed:   dict = {}
 
+        # Cumulative statistics
+        self.total_unique_people = set()
+        self.total_served = 0
+        self.previous_confirmed_ids = set()
+
     def set_polygon_from_frame(self, frame):
         self.polygon = draw_polygon_on_frame(frame)
 
     def _get_crop_roi(self, orig_w, orig_h):
+        
         if self.polygon is None or len(self.polygon) < 3:
             return 0, 0, orig_w, orig_h
         rx1 = int(np.clip(self.polygon[:,0].min(), 0, orig_w))
@@ -396,8 +402,8 @@ class QueueMonitor:
         # ── Downscale for inference ───────────────────────────────────────────
         infer_scale = min(self.INFER_W / crop_w, 1.0)
         infer_frame = cv2.resize(crop,
-                                 (int(crop_w * infer_scale), int(crop_h * infer_scale)),
-                                 interpolation=cv2.INTER_AREA)
+                                (int(crop_w * infer_scale), int(crop_h * infer_scale)),
+                                interpolation=cv2.INTER_AREA)
 
         results = self.model.track(
             infer_frame,
@@ -443,12 +449,13 @@ class QueueMonitor:
                 cx, cy   = (x1+x2)//2, (y1+y2)//2
                 seen_ids.add(track_id)
                 raw_boxes.append(dict(x1=x1, y1=y1, x2=x2, y2=y2,
-                                      cx=cx, cy=cy, track_id=track_id, conf=conf))
+                                    cx=cx, cy=cy, track_id=track_id, conf=conf))
 
         for tid in list(self._track_consecutive):
             if tid not in seen_ids:
                 self._track_consecutive[tid] = 0
                 self._track_confirmed[tid]   = False
+
         for tid in seen_ids:
             self._track_consecutive[tid] = self._track_consecutive.get(tid, 0) + 1
             if self._track_consecutive[tid] >= self.MIN_CONFIRM_FRAMES:
@@ -489,6 +496,17 @@ class QueueMonitor:
         self.region_history.append(count)
         if count > self.max_queue_seen:
             self.max_queue_seen = count
+
+        # Cumulative statistics
+        current_confirmed_ids = {b['track_id'] for b in box_list}
+
+        new_ids = current_confirmed_ids - self.previous_confirmed_ids
+        self.total_unique_people.update(new_ids)
+
+        departed = self.previous_confirmed_ids - current_confirmed_ids
+        self.total_served += len(departed)
+
+        self.previous_confirmed_ids = current_confirmed_ids
 
         # ── ML inference (every ML_INFER_EVERY frames) ────────────────────────
         self._ml_frame_counter += 1
@@ -536,20 +554,25 @@ class QueueMonitor:
         sc    = (0, 0, 255) if over else (0, 255, 0)
         avg   = float(np.mean(self.region_history)) if self.region_history else 0.0
         raw   = len(self._track_consecutive)
+
         lines = [
-            (f"FPS:       {fps:.1f}",                               (0, 255, 0)),
-            (f"Confirmed: {region} {'[QUEUE!]' if over else '[OK]'}", sc),
-            (f"Raw YOLO:  {raw}",                                   (150, 150, 150)),
-            (f"Avg:       {avg:.1f}",                               (255, 180, 0)),
-            (f"Peak:      {self.max_queue_seen}",                   (255, 180, 0)),
+            (f"FPS:       {fps:.1f}",                        (0, 255, 0)),
+            (f"Current:   {region} {'[QUEUE!]' if over else '[OK]'}", sc),
+            (f"Total In:  {len(self.total_unique_people)}",   (255, 180, 0)),
+            (f"Served:    {self.total_served}",               (255, 180, 0)),
+            (f"Raw YOLO:  {raw}",                             (150, 150, 150)),
+            (f"Avg:       {avg:.1f}",                        (255, 180, 0)),
+            (f"Peak:      {self.max_queue_seen}",            (255, 180, 0)),
         ]
+
         panel_h = len(lines) * 30 + 14
         ov = frame.copy()
-        cv2.rectangle(ov, (0, 0), (210, panel_h), (0, 0, 0), -1)
+        cv2.rectangle(ov, (0, 0), (230, panel_h), (0, 0, 0), -1)
         frame = cv2.addWeighted(ov, 0.5, frame, 0.5, 0)
+
         for i, (txt, col) in enumerate(lines):
             cv2.putText(frame, txt, (8, 26 + i*30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, col, 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.60, col, 2)
         return frame
 
     def _draw_ml_overlay(self, frame, ml_result):
@@ -619,11 +642,13 @@ class QueueMonitor:
 
         path = Path(video_path)
         if not path.exists():
-            logger.error(f"Video not found: {video_path}"); return
+            logger.error(f"Video not found: {video_path}")
+            return
 
         cap = cv2.VideoCapture(str(path))
         if not cap.isOpened():
-            logger.error(f"Cannot open: {video_path}"); return
+            logger.error(f"Cannot open: {video_path}")
+            return
 
         src_fps     = cap.get(cv2.CAP_PROP_FPS) or 25
         orig_w      = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -634,7 +659,10 @@ class QueueMonitor:
 
         ret, first = cap.read()
         if not ret:
-            logger.error("Cannot read first frame."); cap.release(); return
+            logger.error("Cannot read first frame.")
+            cap.release()
+            return
+
         self.set_polygon_from_frame(first)
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
@@ -646,7 +674,7 @@ class QueueMonitor:
         if save_output:
             out_path = f"queue_output_{path.stem}.mp4"
             writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"),
-                                     src_fps, (out_w, out_h))
+                                    src_fps, (out_w, out_h))
             logger.info(f"Saving to: {out_path}")
 
         infer_q  = _queue.Queue(maxsize=1)
@@ -659,13 +687,17 @@ class QueueMonitor:
                     frame = infer_q.get(timeout=0.1)
                 except _queue.Empty:
                     continue
+
                 _, count, _, box_list, ml_result = self.process_frame(frame)
                 payload = (count, box_list, ml_result)
+
                 try:
                     result_q.put_nowait(payload)
                 except _queue.Full:
-                    try: result_q.get_nowait()
-                    except _queue.Empty: pass
+                    try:
+                        result_q.get_nowait()
+                    except _queue.Empty:
+                        pass
                     result_q.put_nowait(payload)
 
         yolo_thread = threading.Thread(target=yolo_worker, daemon=True)
@@ -683,7 +715,8 @@ class QueueMonitor:
 
                 ret, frame = cap.read()
                 if not ret:
-                    logger.info("Video ended."); break
+                    logger.info("Video ended.")
+                    break
 
                 try:
                     infer_q.put_nowait(frame)
@@ -705,7 +738,7 @@ class QueueMonitor:
                     cv2.fillPoly(ov, [poly_disp], (0, 255, 255))
                     disp = cv2.addWeighted(ov, 0.18, disp, 0.82, 0)
                     cv2.polylines(disp, [poly_disp], isClosed=True,
-                                  color=(0, 255, 255), thickness=2)
+                                color=(0, 255, 255), thickness=2)
                     cv2.putText(disp, "Region",
                                 (poly_disp[:,0].min()+4, poly_disp[:,1].min()-8),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
@@ -732,21 +765,28 @@ class QueueMonitor:
                 elapsed = time.time() - t_start
                 wait_ms = max(1, int((frame_delay - elapsed) * 1000))
                 if not IN_COLAB and cv2.waitKey(wait_ms) & 0xFF == ord("q"):
-                    logger.info("User quit."); break
+                    logger.info("User quit.")
+                    break
 
         finally:
             stop_evt.set()
             yolo_thread.join(timeout=3)
             cap.release()
-            if writer: writer.release()
-            if display and not IN_COLAB: cv2.destroyAllWindows()
-            logger.info("="*60)
-            logger.info("DONE")
-            logger.info(f"  Frames:      {frame_count}")
-            logger.info(f"  Peak region: {self.max_queue_seen}")
-            avg = float(np.mean(self.region_history)) if self.region_history else 0
-            logger.info(f"  Avg region:  {avg:.1f}")
-            logger.info("="*60)
+            if writer:
+                writer.release()
+            if display and not IN_COLAB:
+                cv2.destroyAllWindows()
+
+            avg = float(np.mean(self.region_history)) if self.region_history else 0.0
+
+            logger.info("=" * 60)
+            logger.info("QUEUE SUMMARY")
+            logger.info(f"  Frames Processed : {frame_count}")
+            logger.info(f"  Total Detected   : {len(self.total_unique_people)}")
+            logger.info(f"  Total Served     : {self.total_served}")
+            logger.info(f"  Peak Queue       : {self.max_queue_seen}")
+            logger.info(f"  Average Queue    : {avg:.2f}")
+            logger.info("=" * 60)
 
     def run_webcam(self, camera_id=0, display=True):
         cap = cv2.VideoCapture(camera_id)
